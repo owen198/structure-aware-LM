@@ -44,22 +44,46 @@ Stages 1–3 run **per dataset folder** — each of the four folders (`BIKE_7`, 
   - **Element whitelist**: every element name declared across the schemas in [`xsd/`](xsd/), cached at `../.preprocess_cache/s1000d_element_whitelist.json`. Used to sanity-check each file's root element (a foreign/edge-case root is logged and kept, not dropped) and reused by Stage 2 for tag-mask eligibility.
   - **Description generation**: LLM-only, one description per file — a single cached, checkpointed Claude Haiku 4.5 call per unique whole-file document (falls back to an extractive summary if uncalled), truncated to `LLM_PROMPT_MAX_CHARS=16000` characters for very large documents.
   - **Duplicates**: whole-file exact duplicates (by content hash) are logged, never dropped — dropping a record at this granularity discards an entire document from an already-small corpus.
-  - **Output**: `../pretrain/<folder_slug>/sda_pairs.{train,dev,test}.jsonl`. Each record: `{"structured", "text", "source_file", "dataset", "element", "tier", "generated_by"}`.
+  - **Output**: `../data/pretrain/<folder_slug>/sda_pairs.{train,dev,test}.jsonl`. Each record: `{"structured", "text", "source_file", "dataset", "element", "tier", "generated_by"}`.
   - Run: `python3 preprocess.py [--input-dirs ...] [--output-dir ...] [--max-llm-calls N] [--llm-concurrency N] [--llm-model ...]`. Default safety cap is 600 live calls/run, covering roughly one call per file across all four folders (~511 files) in a single from-scratch run — a large simplification versus the old per-element chunking, which needed `--max-llm-calls 20000`+ for ~19,800 candidate snippets.
 
 - **`build_xml_entity.py`** — Stage 2: builds Masked Tag Prediction (MEP) examples from each folder's `sda_pairs.*.jsonl`, adapting [SANTA](https://arxiv.org/abs/2305.19912)'s entity-masking idea to XML structure.
   - **What's masked**: element *tag names*, not attribute/text values. For each whole-file document, a random subset of tag *occurrences* (default 50%, no dedup-by-tag-name — repeated tags like sibling `<step>`s are structurally normal) is replaced by a shared T5 sentinel token (`<extra_id_0>`, ...); attributes on masked elements are kept as context. The document root is never masked.
   - **Eligibility**: by default, only S1000D-whitelisted tags are maskable (`--tag-whitelist`/`--no-tag-whitelist`, default on) — reuses `preprocess.py`'s element whitelist to keep the objective scoped to genuine S1000D vocabulary rather than incidental namespace plumbing.
   - **Downsampling** (`--mask-ratio`, default 0.5): fraction of tag occurrences masked, capped at 99 total.
-  - **Output**: `../pretrain/<folder_slug>/mep_pairs.{train,dev,test}.jsonl`. Each record: `{"structured", "masked_structured", "label", "num_masked_tags", "source_file", "dataset", "element"}`. Documents with no maskable tags are dropped.
+  - **Output**: `../data/pretrain/<folder_slug>/mep_pairs.{train,dev,test}.jsonl`. Each record: `{"structured", "masked_structured", "label", "num_masked_tags", "source_file", "dataset", "element"}`. Documents with no maskable tags are dropped.
   - Run: `python3 build_xml_entity.py [--pretrain-root ...] [--datasets FOLDER ...] [--mask-ratio F] [--random-seed N] [--tag-whitelist/--no-tag-whitelist]`.
 
 - **`build_retrieval_dataset.py`** — Stage 3: builds a retrieval finetuning/evaluation dataset from each folder's `sda_pairs.*.jsonl`, mirroring SANTA's Adv/ESCI-small benchmarks (Table 1 of the paper).
   - **Cleanup vs. Stage 1**: documents are deduped to one corpus entry per unique content hash, and descriptions that map to more than one distinct document are dropped as ambiguous queries — "the correct document" needs to be well-defined for retrieval eval. The old parent/child snippet-nesting source of near-duplicate documents no longer exists now that each record is a whole file.
   - **Splits**: reuses Stage 1's file-level train/dev/test assignment, per folder.
-  - **Output**: `../retrieval/<folder_slug>/{corpus,queries}.{train,dev,test}.jsonl` and `qrels.{train,dev,test}.tsv`, in the BEIR/OpenMatch layout. `corpus.jsonl`: `{"docid", "structured", "element", "dataset", "source_file"}`. `queries.jsonl`: `{"qid", "text", "element", "dataset", "source_file"}`. `qrels.tsv`: `query-id\tcorpus-id\tscore` (always `1`).
+  - **Output**: `../data/retrieval/<folder_slug>/{corpus,queries}.{train,dev,test}.jsonl` and `qrels.{train,dev,test}.tsv`, in the BEIR/OpenMatch layout. `corpus.jsonl`: `{"docid", "structured", "element", "dataset", "source_file"}`. `queries.jsonl`: `{"qid", "text", "element", "dataset", "source_file"}`. `qrels.tsv`: `query-id\tcorpus-id\tscore` (always `1`).
   - Run: `python3 build_retrieval_dataset.py [--pretrain-root ...] [--output-root ...] [--datasets FOLDER ...]`.
   - **Known limitation**: per-folder split sizes are small (e.g. FOSSIG: 8 train/2 dev/2 test documents; s1kd-tools-doc: 39/4/3) since each folder's retrieval benchmark is now built in isolation rather than pooled across all four — see the split-ratio row in "Open experiment variables" below.
+
+## Rebuilding `data/`
+
+Only the LLM-generated layer is tracked in git: `data/pretrain/`, `data/pretrain_anonq/`, `data/queries_pooled_taskq/`, plus the LLM response caches in `.preprocess_cache/`. Everything else under `data/` is gitignored and rebuilt from that layer with the commands below (run from the repo root, in this order). Every step was checked to reproduce the existing files byte-for-byte (2026-10-19).
+
+```bash
+PY=datasets/.venv/bin/python
+# per-folder retrieval benchmarks (original + anonymized queries) and the 332-doc pool
+$PY datasets/build_retrieval_dataset.py
+$PY datasets/build_retrieval_dataset.py --pretrain-root data/pretrain_anonq --output-root data/retrieval_anonq --datasets S1000D_spec_sample
+$PY datasets/build_full_corpus.py --root data/retrieval/S1000D_spec_sample
+$PY datasets/build_full_corpus.py --root data/retrieval_anonq/S1000D_spec_sample
+# same-domain halves: original split and the alt split (salt "alt2"), each with an anonymized-query copy
+$PY datasets/build_samedomain_split.py
+$PY datasets/build_samedomain_split.py --salt alt2 --pretrain-out data/pretrain_samedomain_alt --retrieval-out data/retrieval_samedomain_alt
+$PY datasets/build_samedomain_split_anonq.py
+$PY datasets/build_samedomain_split_anonq.py --suffix _alt
+# pooled 508-doc split (data/{pretrain,retrieval}_pooled{,_anonq}/)
+$PY datasets/build_pooled_split.py
+```
+
+The tokenized `santa/data*/` folders are then built from these by `santa/prepare_data.py`, `santa/prepare_samedomain.py`, and `santa/prepare_pooled.py` (see `results/README.md` for which experiment used which).
+
+Regenerating the LLM layer itself, if ever needed, replays the caches with no API calls: `preprocess.py --max-llm-calls 0` (508/508 cache hits) and `build_xml_entity.py` reproduce `data/pretrain/`, and `generate_anon_queries.py --folder <F>` reproduces `data/pretrain_anonq/`. That script exits when `ANTHROPIC_API_KEY` is unset, even if every document is already cached. The exception is `data/queries_pooled_taskq/`: its cache is missing 42 documents, so it has to be kept as committed.
 
 ## Preprocessing data statistics
 
